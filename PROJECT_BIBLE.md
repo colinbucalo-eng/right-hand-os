@@ -2460,6 +2460,44 @@ These rules govern all AI-assisted development in this repository. They are auth
 
 ---
 
+## 30. Robinhood Trading Integration
+
+### Purpose
+
+An optional integration that connects a single Robinhood brokerage account to Right Hand OS via [Robinhood's agentic trading MCP server](https://robinhood.com/us/en/agentic-trading/) (`https://agent.robinhood.com/mcp/trading`), so an authorized Owner can discover that account's available trading tools and place orders. This is unrelated to the four service lines — it exists at `/dashboard/robinhood` as a standalone, tightly-scoped feature, not a core operational module.
+
+### Why this is architecturally separate from every other integration
+
+Every other third-party integration in this document (Stripe, Resend, Twilio, Google Maps/Calendar) is either read-only or moves the company's own operational data. This one can **move real money** on a real brokerage account. It is treated accordingly:
+
+- **No hardcoded trading tools.** `lib/mcp/robinhood-client.ts` discovers tools at runtime via MCP `tools/list` rather than assuming Robinhood's tool names or schemas — the codebase cannot verify Robinhood's exact catalog ahead of time (network egress to `robinhood.com` is blocked in some build/CI environments).
+- **Two-step propose → confirm flow, always.** `lib/services/robinhood-trading.service.ts` never calls an MCP tool synchronously from a single user action. `proposeRobinhoodToolCall` only records a `RobinhoodOrderProposal` (status `PENDING`, 5-minute expiry). A separate, explicit `confirmRobinhoodProposal` call is required to actually invoke the tool. A stale or already-actioned proposal can never be re-executed.
+- **Encrypted tokens at rest.** OAuth access/refresh tokens and the OAuth client secret (if any) are encrypted with AES-256-GCM (`lib/crypto/token-cipher.ts`, key from `TOKEN_ENCRYPTION_KEY`) before being written to `RobinhoodConnection`.
+- **Interim access gate.** Clerk + RBAC (§7–8) are not wired up yet, so there is no real Owner-role session to gate a money-moving feature against. Until Clerk lands, `/dashboard/robinhood` and its Server Actions are locked behind a single shared passphrase (`ROBINHOOD_ADMIN_TOKEN`), verified in `lib/auth/robinhood-session.ts`. **This is a placeholder, not the intended long-term access control** — replace `requireRobinhoodSession()` with a real OWNER-role check as soon as Clerk auth exists (tracked via the `TODO(auth)` comment in `app/dashboard/robinhood/actions.ts`).
+
+### OAuth model
+
+Robinhood's MCP server is expected to follow the standard [MCP authorization spec](https://modelcontextprotocol.io) (OAuth 2.1 + PKCE, RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata). `lib/services/robinhood-oauth.service.ts` performs discovery via the `@modelcontextprotocol/sdk`'s `client/auth` helpers rather than hardcoding Robinhood's authorization/token endpoints. Client credentials resolve in this order:
+
+1. `ROBINHOOD_OAUTH_CLIENT_ID` / `ROBINHOOD_OAUTH_CLIENT_SECRET` — a pre-registered developer-portal app (the expected path; brokerage APIs generally require this for order-placement scopes).
+2. RFC 7591 Dynamic Client Registration, only if no static client ID is set and the discovered authorization server advertises a `registration_endpoint`.
+
+All discovery/token network calls use a 15-second timeout (`fetchWithTimeout` in `robinhood-oauth.service.ts`) so a slow or unreachable Robinhood endpoint fails fast with a clear error instead of hanging the request.
+
+### Data model
+
+See `RobinhoodConnection` and `RobinhoodOrderProposal` in `prisma/schema.prisma`. Single connection row for the whole company (no multi-account support); proposals cascade-delete with their connection on disconnect.
+
+### Required environment variables
+
+See `env.example`: `TOKEN_ENCRYPTION_KEY`, `ROBINHOOD_ADMIN_TOKEN`, `ROBINHOOD_MCP_URL`, `ROBINHOOD_OAUTH_REDIRECT_URI`, `ROBINHOOD_OAUTH_CLIENT_ID`, `ROBINHOOD_OAUTH_CLIENT_SECRET`, `ROBINHOOD_OAUTH_SCOPE`.
+
+### Verification status
+
+The connect → discover → PKCE authorization-URL flow, the passphrase gate, and the propose/confirm data flow were verified end-to-end against a real local Postgres instance during development. The live OAuth handshake and MCP tool calls against Robinhood's actual servers were **not** verified from within this codebase's build environment (egress to `robinhood.com` is blocked there) — verify the live connection in an environment with real network access before relying on this feature.
+
+---
+
 ## Appendix A: Service Area Zip Codes
 
 Fairfield County CT and Westchester County NY zip codes will be maintained in `lib/constants.ts` as a validated array. Lead and job address validation checks against this list. The list must be kept current as service area expands.
